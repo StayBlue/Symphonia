@@ -32,6 +32,10 @@ const OGG_OPUS_COMMENT_SIGNATURE: &[u8] = b"OpusTags";
 /// The maximum support Opus OGG mapping version.
 const OGG_OPUS_MAPPING_VERSION_MAX: u8 = 0x0f;
 
+/// The number of samples, at 48 kHz, an Opus decoder must decode and discard before the target of
+/// a seek for its output to converge. RFC 7845 section 4.6 requires at least 80 ms.
+const OGG_OPUS_SEEK_PRE_ROLL: u64 = 80 * 48;
+
 pub fn detect(serial: u32, buf: &[u8]) -> Result<Option<Box<dyn Mapper>>> {
     // The identification packet for Opus must be a minimum size.
     if buf.len() < OGG_OPUS_MIN_IDENTIFICATION_PACKET_SIZE {
@@ -152,6 +156,10 @@ impl Mapper for OpusMapper {
         &mut self.track
     }
 
+    fn max_rap_period(&self) -> Duration {
+        Duration::new(OGG_OPUS_SEEK_PRE_ROLL)
+    }
+
     fn make_parser(&self) -> Option<Box<dyn super::PacketParser>> {
         Some(Box::new(OpusPacketParser {}))
     }
@@ -186,5 +194,27 @@ impl Mapper for OpusMapper {
                 Ok(MapResult::Unknown)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_seek_pre_roll() {
+        let head = [
+            b'O', b'p', b'u', b's', b'H', b'e', b'a', b'd', // Magic signature
+            1,    // Version
+            2,    // Channel count
+            0x38, 0x01, // Pre-skip (312)
+            0x80, 0xbb, 0x00, 0x00, // Input sample rate (48000)
+            0x00, 0x00, // Output gain
+            0,    // Channel mapping family
+        ];
+
+        let mapper = detect(1, &head).unwrap().expect("an Opus identification header");
+
+        assert_eq!(mapper.max_rap_period(), Duration::new(3840));
     }
 }
