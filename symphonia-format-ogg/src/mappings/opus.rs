@@ -18,7 +18,7 @@ use symphonia_core::formats::Track;
 use symphonia_core::io::{BufReader, ReadBytes};
 use symphonia_core::meta::MetadataBuilder;
 
-use symphonia_core::units::Duration;
+use symphonia_core::units::{Duration, Timestamp};
 use symphonia_metadata::embedded::vorbis::{self, VORBIS_COMMENT_METADATA_INFO};
 
 use log::warn;
@@ -62,7 +62,7 @@ pub fn detect(serial: u32, buf: &[u8]) -> Result<Option<Box<dyn Mapper>>> {
         .with_delay(u32::from(opus_head.pre_skip));
 
     // Instantiate the Opus mapper.
-    let mapper = Box::new(OpusMapper { track, need_comment: true });
+    let mapper = Box::new(OpusMapper { track, pre_skip: opus_head.pre_skip, need_comment: true });
 
     Ok(Some(mapper))
 }
@@ -132,6 +132,7 @@ impl PacketParser for OpusPacketParser {
 
 struct OpusMapper {
     track: Track,
+    pre_skip: u16,
     need_comment: bool,
 }
 
@@ -150,6 +151,12 @@ impl Mapper for OpusMapper {
 
     fn track_mut(&mut self) -> &mut Track {
         &mut self.track
+    }
+
+    fn absgp_to_ts(&self, absgp: u64) -> Timestamp {
+        // The granule position counts the pre-skip samples, which precede the first sample of the
+        // stream (RFC 7845 section 4.2).
+        Timestamp::from(absgp as i64).saturating_sub(Duration::from(u64::from(self.pre_skip)))
     }
 
     fn make_parser(&self) -> Option<Box<dyn super::PacketParser>> {
@@ -186,5 +193,28 @@ impl Mapper for OpusMapper {
                 Ok(MapResult::Unknown)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_granule_position_excludes_pre_skip() {
+        let head = [
+            b'O', b'p', b'u', b's', b'H', b'e', b'a', b'd', // Magic signature
+            1,    // Version
+            2,    // Channel count
+            0x38, 0x01, // Pre-skip (312)
+            0x80, 0xbb, 0x00, 0x00, // Input sample rate (48000)
+            0x00, 0x00, // Output gain
+            0,    // Channel mapping family
+        ];
+
+        let mapper = detect(1, &head).unwrap().expect("an Opus identification header");
+
+        assert_eq!(mapper.absgp_to_ts(0), Timestamp::new(-312));
+        assert_eq!(mapper.absgp_to_ts(48_312), Timestamp::new(48_000));
     }
 }
