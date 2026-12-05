@@ -257,7 +257,7 @@ impl LogicalStream {
                         //
                         // If the encoder set t > 0 to indicate the media begins later, then no
                         // padding frames will get discarded.
-                        Timestamp::from(-(total_pkt_discard.get() as i64))
+                        self.mapper.absgp_to_ts(0).saturating_sub(total_pkt_discard)
                     }
                     else {
                         // Stream starts at t > 0.
@@ -287,8 +287,12 @@ impl LogicalStream {
                 // the current packet.
                 next_pkt_pts = next_pkt_pts.saturating_add(packet.dur);
 
-                // Remove the start trim from the packet's duration. The start trim was populated
-                // earlier.
+                // Frames before the start of the stream (t = 0) are trimmed. The start trim may
+                // already have been populated earlier.
+                let negative = packet.pts.duration_to(Timestamp::ZERO).unwrap_or(Duration::ZERO);
+                packet.trim_start = packet.trim_start.max(negative.min(packet.dur));
+
+                // Remove the start trim from the packet's duration.
                 packet.dur = packet.dur.saturating_sub(packet.trim_start);
 
                 // If the end of the current packet exceeds the page end, trim the end. Don't trim
@@ -373,7 +377,7 @@ impl LogicalStream {
             }
         }
         else {
-            Timestamp::new(-(total_pkt_discard.get() as i64))
+            self.mapper.absgp_to_ts(0).saturating_sub(total_pkt_discard)
         };
 
         let bound = Bound {
@@ -454,25 +458,16 @@ impl LogicalStream {
                     .checked_add(total_pkt_dur)
                     .map(|actual_page_end_ts| actual_page_end_ts.abs_delta(page_end_ts))
             }
-            else if self.start_bound.is_some_and(|b| b.seq == page.header.sequence) {
+            else if let Some(start_bound) =
+                self.start_bound.filter(|b| b.seq == page.header.sequence)
+            {
                 // The start and end page is the same page. The end delay is the amount of excess
-                // page duration after subtracting the page's end timestamp.
-
-                // The amount of start delay, if available.
-                let delay = self.start_bound.map(|s| s.discard).unwrap_or(Duration::ZERO);
-
-                // The page end timestamp does not include delay or padding. Therefore, it is also
-                // the duration of valid content assuming it is non-negative.
-                let valid = page_end_ts.duration_from(Timestamp::ZERO);
-
-                // The amount of valid content plus padding.
-                let valid_and_padding = total_pkt_dur.checked_sub(delay);
-
-                // Take the valid duration from the valid and padding duration to yield the end
-                // padding.
-                valid_and_padding
-                    .zip(valid)
-                    .and_then(|(valid_and_padding, valid)| valid_and_padding.checked_sub(valid))
+                // page duration after subtracting the page's end timestamp from the timestamp at
+                // which the page's decoded frames end.
+                start_bound
+                    .ts
+                    .checked_add(total_pkt_dur)
+                    .and_then(|actual_page_end_ts| actual_page_end_ts.duration_from(page_end_ts))
             }
             else {
                 // Don't have the timestamp of the previous page so it is not possible to
