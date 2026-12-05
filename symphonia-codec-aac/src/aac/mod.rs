@@ -16,6 +16,9 @@ use symphonia_core::audio::{
 };
 use symphonia_core::codecs::CodecInfo;
 use symphonia_core::codecs::audio::well_known::CODEC_ID_AAC;
+use symphonia_core::codecs::audio::well_known::profiles::{
+    CODEC_PROFILE_AAC_HE, CODEC_PROFILE_AAC_HE_V2,
+};
 use symphonia_core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions};
 use symphonia_core::codecs::audio::{AudioDecoder, FinalizeResult};
 use symphonia_core::codecs::registry::{RegisterableAudioDecoder, SupportedAudioCodec};
@@ -123,6 +126,16 @@ impl AacDecoder {
         Ok(())
     }
 
+    /// Notes SBR found in the stream though its AudioSpecificConfig doesn't signal it (implicit
+    /// signalling, ISO/IEC 14496-3, clause 1.6.5), as the stream's profile. Only the AAC core is
+    /// decoded.
+    fn report_sbr(&mut self) {
+        self.asc.sbr_present = true;
+        if !matches!(self.params.profile, Some(CODEC_PROFILE_AAC_HE | CODEC_PROFILE_AAC_HE_V2)) {
+            self.params.with_profile(CODEC_PROFILE_AAC_HE);
+        }
+    }
+
     fn decode_ga<B: ReadBitsLtr + FiniteBitStream>(&mut self, bs: &mut B) -> Result<()> {
         let mut cur_pair = 0;
         let mut cur_ch = 0;
@@ -191,7 +204,7 @@ impl AacDecoder {
                         match ext_type {
                             // EXT_SBR_DATA (0xd)
                             // EXT_SBR_DATA_CRC (0xe)
-                            0xd | 0xe => self.asc.sbr_present = true,
+                            0xd | 0xe => self.report_sbr(),
                             // EXT_FILL (0x0)
                             // EXT_FILL_DATA (0x1)
                             // EXT_DATA_ELEMENT (0x2)
@@ -300,5 +313,43 @@ impl RegisterableAudioDecoder for AacDecoder {
             "Advanced Audio Coding",
             &[codec_profile!(CODEC_PROFILE_AAC_LC, "aac-lc", "Low Complexity"),]
         )]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use symphonia_core::codecs::audio::AudioDecoder;
+    use symphonia_core::codecs::audio::well_known::CODEC_ID_AAC;
+    use symphonia_core::codecs::audio::well_known::profiles::CODEC_PROFILE_AAC_HE;
+    use symphonia_core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions};
+    use symphonia_core::packet::Packet;
+    use symphonia_core::units::{Duration, Timestamp};
+
+    use super::AacDecoder;
+
+    /// An AAC LC decoder for a 44.1 kHz stereo stream.
+    fn decoder() -> AacDecoder {
+        let mut params = AudioCodecParameters::new();
+        params.for_codec(CODEC_ID_AAC).with_extra_data(Box::new([0x12, 0x10]));
+        AacDecoder::try_new(&params, &AudioDecoderOptions::default()).unwrap()
+    }
+
+    /// A raw data block of one fill element, of `extension_type` and one byte of payload, then
+    /// the end.
+    fn fill(extension_type: u8) -> Packet {
+        // ID_FIL, count 2, extension type, 4 bits of the payload, a byte, ID_END.
+        let bits =
+            (0b110 << 29) | (0b0010 << 25) | (u32::from(extension_type) << 21) | (0b111 << 6);
+        Packet::new(0, Timestamp::new(0), Duration::new(1024), bits.to_be_bytes())
+    }
+
+    #[test]
+    fn verify_in_band_sbr_is_reported_as_he_aac() {
+        let mut decoder = decoder();
+        decoder.decode(&fill(0x0)).unwrap();
+        assert_eq!(decoder.codec_params().profile, None);
+        // EXT_SBR_DATA
+        decoder.decode(&fill(0xd)).unwrap();
+        assert_eq!(decoder.codec_params().profile, Some(CODEC_PROFILE_AAC_HE));
     }
 }
