@@ -50,6 +50,9 @@ pub struct TrackState {
     media_start: u64,
     /// The timestamp at which presentation ends, if known.
     end_ts: Option<Timestamp>,
+    /// For an audio track whose timescale is not its sample rate, the timescale and sample rate,
+    /// to convert the trimmed duration of its packets to frames.
+    trim_scale: Option<(u32, u32)>,
 }
 
 impl TrackState {
@@ -112,6 +115,14 @@ impl TrackState {
             }
         }
 
+        let trim_scale = match &track.codec_params {
+            Some(CodecParameters::Audio(audio)) => audio
+                .sample_rate
+                .filter(|&rate| rate != timespan.timescale.get())
+                .map(|rate| (timespan.timescale.get(), rate)),
+            _ => None,
+        };
+
         let state = Self {
             track_num,
             track_id: trak.tkhd.id,
@@ -120,6 +131,7 @@ impl TrackState {
             next_sample_pos: 0,
             media_start,
             end_ts: edit.and(presented_dur).and_then(|dur| Timestamp::try_from(dur).ok()),
+            trim_scale,
         };
 
         (state, track)
@@ -141,6 +153,8 @@ struct NextSampleInfo {
     dur: Duration,
     /// The timestamp at which presentation of the next sample's track ends, if known.
     end_ts: Option<Timestamp>,
+    /// The timescale and sample rate of the next sample's track, if they differ.
+    trim_scale: Option<(u32, u32)>,
     /// The segment containing the next sample.
     seg_idx: usize,
 }
@@ -357,8 +371,8 @@ impl<'s> IsoMp4Reader<'s> {
                 TimeSpan::new(trak.mdia.mdhd.timescale, duration)
             };
 
-            // Only edits of audio tracks whose timescale is their sample rate are applied, since
-            // their media time counts frames.
+            // Only edits of audio tracks are applied, since only the trimmed frames of audio
+            // packets are signalled.
             let edit = trak
                 .edts
                 .as_ref()
@@ -368,11 +382,7 @@ impl<'s> IsoMp4Reader<'s> {
                 })
                 .filter(|_| {
                     let codec_params = trak.mdia.minf.stbl.stsd.make_codec_params();
-                    matches!(
-                        codec_params,
-                        Some(CodecParameters::Audio(audio))
-                            if audio.sample_rate == Some(trak.mdia.mdhd.timescale.get())
-                    )
+                    matches!(codec_params, Some(CodecParameters::Audio(_)))
                 });
 
             let (track_state, track) = TrackState::make(t, trak, &timespan, edit);
@@ -447,6 +457,7 @@ impl<'s> IsoMp4Reader<'s> {
                                 time: sample_time,
                                 dur: Duration::from(timing.dur),
                                 end_ts: state.end_ts,
+                                trim_scale: state.trim_scale,
                                 seg_idx: seg_idx_delta + state.cur_seg,
                             });
                         }
@@ -723,14 +734,26 @@ impl FormatReader for IsoMp4Reader<'_> {
             self.iter.read_raw_boxed_slice_exact(sample_info.pos, sample_info.len as usize)?;
 
         // Trim the frames of the sample that are not presented.
-        Ok(Some(
-            PacketBuilder::new()
-                .track_id(next_sample_info.track_id)
-                .pts(next_sample_info.ts)
-                .trimmed_dur(next_sample_info.dur, next_sample_info.end_ts)
-                .data(data)
-                .build(),
-        ))
+        let mut packet = PacketBuilder::new()
+            .track_id(next_sample_info.track_id)
+            .pts(next_sample_info.ts)
+            .trimmed_dur(next_sample_info.dur, next_sample_info.end_ts)
+            .data(data)
+            .build();
+
+        // The trims are in timescale units, but a decoder trims frames.
+        if let Some((timescale, sample_rate)) = next_sample_info.trim_scale {
+            let to_frames = |dur: Duration| {
+                let frames =
+                    u128::from(dur.get()) * u128::from(sample_rate) / u128::from(timescale);
+                Duration::new(u64::try_from(frames).unwrap_or(u64::MAX))
+            };
+
+            packet.trim_start = to_frames(packet.trim_start);
+            packet.trim_end = to_frames(packet.trim_end);
+        }
+
+        Ok(Some(packet))
     }
 
     fn metadata(&mut self) -> Metadata<'_> {
