@@ -23,7 +23,7 @@ use std::io::{Seek, SeekFrom};
 use std::num::NonZero;
 use std::sync::Arc;
 
-use crate::atoms::{AtomError, AtomIterator, AtomType, ReadAtom};
+use crate::atoms::{AtomError, AtomIterator, AtomType, MediaSpan, ReadAtom};
 use crate::atoms::{FtypAtom, MetaAtom, MoofAtom, MoovAtom, SidxAtom, TrakAtom};
 use crate::stream::*;
 
@@ -46,10 +46,22 @@ pub struct TrackState {
     next_sample: u32,
     /// The current sample byte position relative to the start of the track.
     next_sample_pos: u64,
+    /// The media time of the first presented sample.
+    media_start: u64,
+    /// The timestamp at which presentation ends, if known.
+    end_ts: Option<Timestamp>,
+    /// For an audio track whose timescale is not its sample rate, the timescale and sample rate,
+    /// to convert the trimmed duration of its packets to frames.
+    trim_scale: Option<(u32, u32)>,
 }
 
 impl TrackState {
-    pub fn make(track_num: usize, trak: &TrakAtom, timespan: &TimeSpan) -> (Self, Track) {
+    pub fn make(
+        track_num: usize,
+        trak: &TrakAtom,
+        timespan: &TimeSpan,
+        edit: Option<MediaSpan>,
+    ) -> (Self, Track) {
         let mut track = Track::new(trak.tkhd.id);
 
         // Create the codec parameters using the sample description atom.
@@ -57,10 +69,38 @@ impl TrackState {
             track.with_codec_params(codec_params);
         }
 
+        // The duration of all samples, if known.
+        let media_dur = Some(timespan.duration.get()).filter(|&dur| dur > 0);
+
+        // An edit list presents only part of the media. The media before it is encoder delay, and
+        // the media after it is padding.
+        let media_start = edit.map_or(0, |edit| edit.start);
+
+        let presented_dur = match (edit.and_then(|edit| edit.duration), media_dur) {
+            (Some(dur), Some(media_dur)) => Some(dur.min(media_dur.saturating_sub(media_start))),
+            (Some(dur), None) => Some(dur),
+            (None, Some(media_dur)) => Some(media_dur.saturating_sub(media_start)),
+            (None, None) => None,
+        };
+
         // Populate timing information.
-        track
-            .with_time_base(TimeBase::from_recip(timespan.timescale))
-            .with_duration(timespan.duration);
+        track.with_time_base(TimeBase::from_recip(timespan.timescale));
+
+        if let Some(dur) = presented_dur {
+            track.with_duration(Duration::new(dur));
+        }
+
+        if edit.is_some() {
+            if let Ok(delay) = u32::try_from(media_start) {
+                track.with_delay(delay);
+            }
+
+            if let (Some(media_dur), Some(dur)) = (media_dur, presented_dur) {
+                if let Ok(padding) = u32::try_from(media_dur - media_start - dur) {
+                    track.with_padding(padding);
+                }
+            }
+        }
 
         // If the track is an audio track, and the timescale is equal to the sample rate, then the
         // number of frames is equal to the duration. This is the case for almost all audio tracks.
@@ -68,11 +108,20 @@ impl TrackState {
         // frames.
         if let Some(CodecParameters::Audio(audio)) = &track.codec_params {
             if let Some(sample_rate) = audio.sample_rate {
-                if sample_rate == timespan.timescale.get() {
-                    track.with_num_frames(timespan.duration.get());
+                if let Some(dur) = presented_dur.filter(|_| sample_rate == timespan.timescale.get())
+                {
+                    track.with_num_frames(dur);
                 }
             }
         }
+
+        let trim_scale = match &track.codec_params {
+            Some(CodecParameters::Audio(audio)) => audio
+                .sample_rate
+                .filter(|&rate| rate != timespan.timescale.get())
+                .map(|rate| (timespan.timescale.get(), rate)),
+            _ => None,
+        };
 
         let state = Self {
             track_num,
@@ -80,6 +129,9 @@ impl TrackState {
             cur_seg: 0,
             next_sample: 0,
             next_sample_pos: 0,
+            media_start,
+            end_ts: edit.and(presented_dur).and_then(|dur| Timestamp::try_from(dur).ok()),
+            trim_scale,
         };
 
         (state, track)
@@ -99,6 +151,10 @@ struct NextSampleInfo {
     time: Time,
     /// The duration of the next sample.
     dur: Duration,
+    /// The timestamp at which presentation of the next sample's track ends, if known.
+    end_ts: Option<Timestamp>,
+    /// The timescale and sample rate of the next sample's track, if they differ.
+    trim_scale: Option<(u32, u32)>,
     /// The segment containing the next sample.
     seg_idx: usize,
 }
@@ -315,7 +371,21 @@ impl<'s> IsoMp4Reader<'s> {
                 TimeSpan::new(trak.mdia.mdhd.timescale, duration)
             };
 
-            let (track_state, track) = TrackState::make(t, trak, &timespan);
+            // Only edits of audio tracks are applied, since only the trimmed frames of audio
+            // packets are signalled.
+            let edit = trak
+                .edts
+                .as_ref()
+                .and_then(|edts| edts.elst.as_ref())
+                .and_then(|elst| {
+                    elst.media_span(moov.mvhd.timescale.get(), trak.mdia.mdhd.timescale.get())
+                })
+                .filter(|_| {
+                    let codec_params = trak.mdia.minf.stbl.stsd.make_codec_params();
+                    matches!(codec_params, Some(CodecParameters::Audio(_)))
+                });
+
+            let (track_state, track) = TrackState::make(t, trak, &timespan, edit);
 
             tracks.push(track);
             track_states.push(track_state);
@@ -358,8 +428,9 @@ impl<'s> IsoMp4Reader<'s> {
             for (seg_idx_delta, seg) in self.segs[state.cur_seg..].iter().enumerate() {
                 // Try to get the timestamp for the next sample of the track from the segment.
                 if let Some(timing) = seg.sample_timing(state.track_num, state.next_sample)? {
-                    // Calculate the presentation time using the timestamp.
-                    let Some(ts) = timing.ts.try_into().ok()
+                    // Calculate the presentation time using the timestamp, relative to the start of
+                    // the presented media.
+                    let Some(ts) = media_ts_to_ts(timing.ts, state.media_start)
                     else {
                         return Ok(None);
                     };
@@ -385,6 +456,8 @@ impl<'s> IsoMp4Reader<'s> {
                                 ts,
                                 time: sample_time,
                                 dur: Duration::from(timing.dur),
+                                end_ts: state.end_ts,
+                                trim_scale: state.trim_scale,
                                 seg_idx: seg_idx_delta + state.cur_seg,
                             });
                         }
@@ -522,13 +595,21 @@ impl<'s> IsoMp4Reader<'s> {
             return seek_error(SeekErrorKind::OutOfRange);
         }
 
+        // The media time of the timestamp.
+        let media_start = self.track_states[track_num].media_start;
+
+        let media_ts = match ts.get().checked_add_unsigned(media_start) {
+            Some(media_ts) => media_ts as u64,
+            None => return seek_error(SeekErrorKind::OutOfRange),
+        };
+
         let mut seg_skip = 0;
 
         let seek_loc = 'locate: loop {
             // Iterate over all segments and attempt to find the segment and sample number that
             // contains the desired timestamp. Skip segments already examined.
             for (seg_idx, seg) in self.segs.iter().enumerate().skip(seg_skip) {
-                if let Some(sample_num) = seg.ts_sample(track_num, ts.get() as u64)? {
+                if let Some(sample_num) = seg.ts_sample(track_num, media_ts)? {
                     break 'locate SeekLocation { seg_idx, sample_num };
                 }
 
@@ -551,8 +632,8 @@ impl<'s> IsoMp4Reader<'s> {
         };
 
         // Try to convert the sample timing to a timestamp.
-        let actual_ts = match Timestamp::try_from(timing.ts) {
-            Ok(ts) => ts,
+        let actual_ts = match media_ts_to_ts(timing.ts, media_start) {
+            Some(ts) => ts,
             _ => return seek_error(SeekErrorKind::OutOfRange),
         };
 
@@ -652,12 +733,27 @@ impl FormatReader for IsoMp4Reader<'_> {
         let data =
             self.iter.read_raw_boxed_slice_exact(sample_info.pos, sample_info.len as usize)?;
 
-        Ok(Some(Packet::new(
-            next_sample_info.track_id,
-            next_sample_info.ts,
-            next_sample_info.dur,
-            data,
-        )))
+        // Trim the frames of the sample that are not presented.
+        let mut packet = PacketBuilder::new()
+            .track_id(next_sample_info.track_id)
+            .pts(next_sample_info.ts)
+            .trimmed_dur(next_sample_info.dur, next_sample_info.end_ts)
+            .data(data)
+            .build();
+
+        // The trims are in timescale units, but a decoder trims frames.
+        if let Some((timescale, sample_rate)) = next_sample_info.trim_scale {
+            let to_frames = |dur: Duration| {
+                let frames =
+                    u128::from(dur.get()) * u128::from(sample_rate) / u128::from(timescale);
+                Duration::new(u64::try_from(frames).unwrap_or(u64::MAX))
+            };
+
+            packet.trim_start = to_frames(packet.trim_start);
+            packet.trim_end = to_frames(packet.trim_end);
+        }
+
+        Ok(Some(packet))
     }
 
     fn metadata(&mut self) -> Metadata<'_> {
@@ -772,3 +868,10 @@ impl From<AtomError> for Error {
 //         ((duration as u128 * dst_timescale.get() as u128) / src_timescale.get() as u128) as u64,
 //     )
 // }
+
+/// Converts a media time to a timestamp relative to the media time of the first presented sample.
+fn media_ts_to_ts(media_ts: u64, media_start: u64) -> Option<Timestamp> {
+    let media_ts = i64::try_from(media_ts).ok()?;
+    let media_start = i64::try_from(media_start).ok()?;
+    Some(Timestamp::new(media_ts.checked_sub(media_start)?))
+}
