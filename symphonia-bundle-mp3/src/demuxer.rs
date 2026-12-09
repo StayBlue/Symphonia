@@ -45,6 +45,9 @@ pub struct MpaReader<'s> {
     metadata: MetadataLog,
     first_packet_pos: u64,
     next_packet_ts: Timestamp,
+    /// The number of frames a Xing/Info or VBRI tag counts. Unlike an estimated length, it ends
+    /// the track.
+    counted_frames: Option<u64>,
 }
 
 impl Scoreable for MpaReader<'_> {
@@ -206,8 +209,7 @@ impl FormatReader for MpaReader<'_> {
             .pts(pts)
             .trimmed_dur(
                 dur,
-                self.tracks[0]
-                    .num_frames
+                self.counted_frames
                     .map(Duration::from)
                     .and_then(|dur| dur.timestamp_from(Timestamp::ZERO)),
             )
@@ -248,18 +250,26 @@ impl FormatReader for MpaReader<'_> {
             }
         };
 
-        // Get the total duration of the track (excludes delay and padding).
-        let dur_ts = self.tracks[0].num_frames.map(Duration::from);
-
         // Get the delay and padding values (or 0 if unknown).
         let delay = self.tracks[0].delay.unwrap_or(0);
         let padding = self.tracks[0].padding.unwrap_or(0);
 
-        // Calculate the valid timestamp bounds of the track.
+        // Calculate the timestamp bounds of a track of the given number of frames (excludes delay
+        // and padding).
         let min_ts = Timestamp::from(-i64::from(delay));
-        let max_ts = dur_ts
-            .and_then(|dur| min_ts.checked_add(dur))
-            .and_then(|dur| dur.checked_add(Duration::from(delay + padding)));
+        let end_ts = |num_frames: Option<u64>| {
+            num_frames
+                .map(Duration::from)
+                .and_then(|dur| min_ts.checked_add(dur))
+                .and_then(|dur| dur.checked_add(Duration::from(delay + padding)))
+        };
+
+        // A coarse seek places timestamps by the track's length, estimated or not. Otherwise, only
+        // a counted length bounds the track, as an estimated length may be short of its end.
+        let max_ts = match mode {
+            SeekMode::Coarse => end_ts(self.tracks[0].num_frames),
+            SeekMode::Accurate => end_ts(self.counted_frames),
+        };
 
         // Ensure the seek position is within the bounds of the track.
         if required_ts < min_ts {
@@ -428,6 +438,8 @@ impl<'s> MpaReader<'s> {
 
         track.with_codec_params(CodecParameters::Audio(codec_params));
 
+        let mut counted_frames = None;
+
         // Check if there is a Xing/Info tag contained in the first frame.
         if let Some(info_tag) = try_read_info_tag(&packet, &header) {
             // The LAME tag contains ReplayGain and padding information.
@@ -445,7 +457,10 @@ impl<'s> MpaReader<'s> {
                 // Remove delay and padding frames.
                 let discard = track.delay.unwrap_or(0) + track.padding.unwrap_or(0);
 
-                track.with_num_frames(num_frames.saturating_sub(u64::from(discard)));
+                let num_frames = num_frames.saturating_sub(u64::from(discard));
+
+                counted_frames = Some(num_frames);
+                track.with_num_frames(num_frames);
             }
         }
         else if let Some(vbri_tag) = try_read_vbri_tag(&packet, &header) {
@@ -453,7 +468,7 @@ impl<'s> MpaReader<'s> {
 
             let num_frames = u64::from(vbri_tag.num_mpeg_frames) * u64::from(header.num_frames());
 
-            // Check if there is a VBRI tag.
+            counted_frames = Some(num_frames);
             track.with_num_frames(num_frames);
         }
         else {
@@ -487,6 +502,7 @@ impl<'s> MpaReader<'s> {
             metadata: opts.external_data.metadata.unwrap_or_default(),
             first_packet_pos,
             next_packet_ts,
+            counted_frames,
         })
     }
 
@@ -1108,5 +1124,55 @@ mod tests {
 
         // Ensure the heuristic returns true even if a non-zero CRC is present.
         assert!(is_maybe_vbri_tag(&buf, &header));
+    }
+
+    /// An MPEG-1 Layer III stream at 44.1 kHz without a Xing/Info or VBRI tag: `loud` frames at
+    /// 320 kbps, then `quiet` frames at 32 kbps, so its length estimated from the first frames is
+    /// short of the end.
+    fn untagged_stream(loud: usize, quiet: usize) -> Vec<u8> {
+        let mut buf = Vec::new();
+        for (bitrate_idx, frame_len, count) in [(0xe0, 1044, loud), (0x10, 104, quiet)] {
+            for _ in 0..count {
+                let start = buf.len();
+                buf.extend_from_slice(&[0xff, 0xfb, bitrate_idx, 0x00]);
+                buf.resize(start + frame_len, 0);
+            }
+        }
+        buf
+    }
+
+    fn untagged_reader(loud: usize, quiet: usize) -> MpaReader<'static> {
+        let stream = Box::new(std::io::Cursor::new(untagged_stream(loud, quiet)));
+        let mss = MediaSourceStream::new(stream, Default::default());
+        MpaReader::try_new(mss, FormatOptions::default()).expect("the stream opens")
+    }
+
+    #[test]
+    fn verify_estimated_length_does_not_end_the_track() {
+        let mut reader = untagged_reader(20, 80);
+
+        // The estimate is short of the end.
+        let estimate = reader.tracks()[0].num_frames.expect("an estimated length");
+        assert!(estimate < 100 * 1152);
+
+        let mut num_frames = 0;
+        while let Some(packet) = reader.next_packet().unwrap() {
+            assert_eq!(packet.trim_end, Duration::ZERO);
+            num_frames += packet.dur.get();
+        }
+        assert_eq!(num_frames, 100 * 1152);
+    }
+
+    #[test]
+    fn verify_accurate_seek_past_estimated_length() {
+        let mut reader = untagged_reader(20, 80);
+
+        let ts = Timestamp::from(90 * 1152);
+        let seeked =
+            reader.seek(SeekMode::Accurate, SeekTo::Timestamp { ts, track_id: 0 }).unwrap();
+        assert_eq!(seeked.actual_ts, ts);
+
+        let packet = reader.next_packet().unwrap().expect("a packet after the seek");
+        assert_eq!(packet.pts, ts);
     }
 }
