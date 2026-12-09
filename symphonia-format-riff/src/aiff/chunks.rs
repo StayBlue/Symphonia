@@ -322,8 +322,14 @@ impl ParseChunk for SoundChunk {
             return unsupported_error("aiff: no support for aiff block-aligned data");
         }
 
-        if offset > len - 8 {
-            return decode_error("aiff: sound data offset too large");
+        // If the length is u32::MAX, that usually indicates the file is streaming and the length is
+        // not known.
+        let len = Some(len).filter(|&len| len != u32::MAX);
+
+        if let Some(len) = len {
+            if offset > len - 8 {
+                return decode_error("aiff: sound data offset too large");
+            }
         }
 
         reader.ignore_bytes(u64::from(offset))?;
@@ -332,7 +338,7 @@ impl ParseChunk for SoundChunk {
 
         // TODO: FFmpeg seems to set the chunk length to 0 when streaming. This, however, doesn't
         // appear to be well supported, event by FFmpeg.
-        Ok(SoundChunk { len: Some(len - offset - 8), offset, block_size, data_start_pos })
+        Ok(SoundChunk { len: len.map(|len| len - offset - 8), offset, block_size, data_start_pos })
     }
 }
 
