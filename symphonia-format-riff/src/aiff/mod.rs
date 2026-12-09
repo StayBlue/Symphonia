@@ -91,8 +91,12 @@ impl<'s> AiffReader<'s> {
             return unsupported_error("aiff: riff form is not aiff or aifc");
         }
 
+        // When streaming, the FORM (parent) and SSND (child) chunk lengths may be (2^32)-1 since the
+        // size is not known ahead of time.
+        let riff_data_len = if riff_len < u32::MAX { Some(riff_len - 4) } else { None };
+
         let mut riff_chunks =
-            ChunksReader::<RiffAiffChunks>::new(Some(riff_len - 4), ByteOrder::BigEndian);
+            ChunksReader::<RiffAiffChunks>::new(riff_data_len, ByteOrder::BigEndian);
 
         // Chunks can be read in any order, so collect them to be processed later.
         let mut comm = None;
@@ -471,5 +475,68 @@ impl FormatReader for AiffReader<'_> {
         Self: 's,
     {
         self.reader
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    /// A 16-bit stereo AIFF stream of `frames` frames, with the FORM and SSND chunk lengths unknown.
+    fn streamed_aiff(frames: u16) -> Vec<u8> {
+        let mut aiff = Vec::new();
+        aiff.extend_from_slice(b"FORM");
+        aiff.extend_from_slice(&u32::MAX.to_be_bytes());
+        aiff.extend_from_slice(b"AIFF");
+        aiff.extend_from_slice(b"COMM");
+        aiff.extend_from_slice(&18u32.to_be_bytes());
+        aiff.extend_from_slice(&2u16.to_be_bytes());
+        aiff.extend_from_slice(&u32::from(frames).to_be_bytes());
+        aiff.extend_from_slice(&16u16.to_be_bytes());
+        // 44100 Hz as an 80-bit extended float.
+        aiff.extend_from_slice(&[0x40, 0x0e, 0xac, 0x44, 0, 0, 0, 0, 0, 0]);
+        aiff.extend_from_slice(b"SSND");
+        aiff.extend_from_slice(&u32::MAX.to_be_bytes());
+        aiff.extend_from_slice(&0u32.to_be_bytes());
+        aiff.extend_from_slice(&0u32.to_be_bytes());
+        for frame in 0..frames {
+            aiff.extend_from_slice(&frame.to_be_bytes());
+            aiff.extend_from_slice(&(!frame).to_be_bytes());
+        }
+        aiff
+    }
+
+    fn read_bytes(mss: MediaSourceStream<'_>) -> usize {
+        let mut reader =
+            AiffReader::try_new(mss, FormatOptions::default()).expect("the stream opens");
+        let mut bytes = 0;
+        // Without a known length, the sound data ends where the stream does.
+        loop {
+            match reader.next_packet() {
+                Ok(Some(packet)) => bytes += packet.data.len(),
+                Ok(None) => return bytes,
+                Err(Error::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return bytes;
+                }
+                Err(err) => panic!("{err}"),
+            }
+        }
+    }
+
+    #[test]
+    fn verify_reads_streamed_aiff_with_unknown_lengths() {
+        let aiff = streamed_aiff(1000);
+
+        let seekable =
+            MediaSourceStream::new(Box::new(Cursor::new(aiff.clone())), Default::default());
+        assert_eq!(read_bytes(seekable), 4000);
+
+        let unseekable = MediaSourceStream::new(
+            Box::new(ReadOnlySource::new(Cursor::new(aiff))),
+            Default::default(),
+        );
+        assert_eq!(read_bytes(unseekable), 4000);
     }
 }
