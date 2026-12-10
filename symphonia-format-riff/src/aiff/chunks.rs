@@ -14,8 +14,8 @@ use log::debug;
 use symphonia_core::audio::{Channels, layouts};
 use symphonia_core::codecs::audio::well_known::{
     CODEC_ID_PCM_ALAW, CODEC_ID_PCM_F32BE, CODEC_ID_PCM_F64BE, CODEC_ID_PCM_MULAW, CODEC_ID_PCM_S8,
-    CODEC_ID_PCM_S16BE, CODEC_ID_PCM_S16LE, CODEC_ID_PCM_S24BE, CODEC_ID_PCM_S32BE,
-    CODEC_ID_PCM_S32LE, CODEC_ID_PCM_U8,
+    CODEC_ID_PCM_S16BE, CODEC_ID_PCM_S16LE, CODEC_ID_PCM_S24BE, CODEC_ID_PCM_S24LE,
+    CODEC_ID_PCM_S32BE, CODEC_ID_PCM_S32LE, CODEC_ID_PCM_U8,
 };
 use symphonia_core::errors::{Result, decode_error, unsupported_error};
 use symphonia_core::io::ReadBytes;
@@ -137,8 +137,15 @@ impl CommonChunk {
 
     fn read_sowt_fmt(bits_per_sample: u16, num_channels: u16) -> Result<FormatData> {
         let codec = match bits_per_sample {
+            8 => CODEC_ID_PCM_S8,
             16 => CODEC_ID_PCM_S16LE,
-            _ => return decode_error("aiff: bits per sample for sowt must be 16 bits"),
+            24 => CODEC_ID_PCM_S24LE,
+            32 => CODEC_ID_PCM_S32LE,
+            _ => {
+                return decode_error(
+                    "aiff: bits per sample for sowt must be 8, 16, 24, or 32 bits",
+                );
+            }
         };
 
         let channels = map_aiff_channel_count(num_channels)?;
@@ -557,4 +564,83 @@ fn map_aiff_channel_count(count: u16) -> Result<Channels> {
         _ => Channels::Discrete(count),
     };
     Ok(channels)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use symphonia_core::codecs::CodecParameters;
+    use symphonia_core::codecs::audio::well_known::CODEC_ID_PCM_S16LE;
+    use symphonia_core::formats::{FormatOptions, FormatReader};
+    use symphonia_core::io::MediaSourceStream;
+
+    use super::*;
+    use crate::aiff::AiffReader;
+
+    /// A stereo AIFF-C stream of little-endian ("sowt") samples of `bits` bits, of `frames` frames.
+    fn sowt_aifc(bits: u16, frames: u32) -> Vec<u8> {
+        let data_len = frames * 2 * u32::from(bits / 8);
+        let mut comm = Vec::new();
+        comm.extend_from_slice(&2u16.to_be_bytes());
+        comm.extend_from_slice(&frames.to_be_bytes());
+        comm.extend_from_slice(&bits.to_be_bytes());
+        // 44100 Hz as an 80-bit extended float.
+        comm.extend_from_slice(&[0x40, 0x0e, 0xac, 0x44, 0, 0, 0, 0, 0, 0]);
+        comm.extend_from_slice(b"sowt");
+        // An empty compression name, padded to an even length.
+        comm.extend_from_slice(&[0, 0]);
+
+        let mut body = b"AIFC".to_vec();
+        body.extend_from_slice(b"FVER");
+        body.extend_from_slice(&4u32.to_be_bytes());
+        body.extend_from_slice(&0xa280_5140u32.to_be_bytes());
+        body.extend_from_slice(b"COMM");
+        body.extend_from_slice(&(comm.len() as u32).to_be_bytes());
+        body.extend_from_slice(&comm);
+        body.extend_from_slice(b"SSND");
+        body.extend_from_slice(&(data_len + 8).to_be_bytes());
+        body.extend_from_slice(&[0; 8]);
+        body.extend((0..data_len).map(|byte| byte as u8));
+
+        let mut aifc = b"FORM".to_vec();
+        aifc.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        aifc.extend_from_slice(&body);
+        aifc
+    }
+
+    fn open(aifc: Vec<u8>) -> Result<AiffReader<'static>> {
+        let mss = MediaSourceStream::new(Box::new(Cursor::new(aifc)), Default::default());
+        AiffReader::try_new(mss, FormatOptions::default())
+    }
+
+    #[test]
+    fn verify_reads_sowt_of_each_byte_aligned_sample_size() {
+        let sizes = [
+            (8, CODEC_ID_PCM_S8),
+            (16, CODEC_ID_PCM_S16LE),
+            (24, CODEC_ID_PCM_S24LE),
+            (32, CODEC_ID_PCM_S32LE),
+        ];
+        for (bits, codec) in sizes {
+            let mut reader = open(sowt_aifc(bits, 100)).expect("the stream opens");
+            let Some(CodecParameters::Audio(params)) = &reader.tracks()[0].codec_params
+            else {
+                panic!("{bits}-bit sowt has no audio codec parameters");
+            };
+            assert_eq!(params.codec, codec, "{bits}-bit sowt");
+            assert_eq!(params.bits_per_sample, Some(u32::from(bits)));
+
+            let mut bytes = 0;
+            while let Some(packet) = reader.next_packet().expect("the packets read") {
+                bytes += packet.data.len();
+            }
+            assert_eq!(bytes, 100 * 2 * usize::from(bits / 8), "{bits}-bit sowt");
+        }
+    }
+
+    #[test]
+    fn verify_refuses_sowt_of_other_sample_sizes() {
+        assert!(open(sowt_aifc(12, 100)).is_err());
+    }
 }
